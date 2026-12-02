@@ -26,7 +26,10 @@ from telegram import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     InlineKeyboardMarkup,
-    InlineKeyboardButton
+    InlineKeyboardButton,
+    InlineQueryResultArticle,
+    InlineQueryResultsButton,
+    InputTextMessageContent,
 )
 from telegram.error import NetworkError
 from telegram.ext import (
@@ -35,6 +38,7 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ChatMemberHandler,
+    InlineQueryHandler,
     ContextTypes,
     filters
 )
@@ -1772,6 +1776,104 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
         reply_markup=get_main_keyboard(user.id, lang=user_lang)
     )
+
+# ---------- Inline mode: "@bot tomorrow" in any chat ----------
+INLINE_DAY_WORDS = {
+    0: ("today", "сегодня", "сег", "šodien", "sodien"),
+    1: ("tomorrow", "завтра", "зав", "rīt", "rit"),
+    2: ("послезавтра", "parīt", "parit"),
+}
+INLINE_WEEK_WORDS = ("week", "неделя", "нед", "nedēļa", "nedela")
+INLINE_NEXT_WEEK_WORDS = ("next", "след", "следующая", "nākamā", "nakama")
+# weekday prefixes: ru / lv / en
+INLINE_WEEKDAYS = [
+    ("пн", "пон", "pr", "pirm", "mon"),
+    ("вт", "вто", "ot", "otr", "tue"),
+    ("ср", "сре", "tr", "treš", "tres", "wed"),
+    ("чт", "чет", "ce", "cet", "thu"),
+    ("пт", "пят", "pk", "pie", "fri"),
+    ("сб", "суб", "se", "ses", "sat"),
+    ("вс", "вос", "sv", "sve", "sun"),
+]
+INLINE_LABELS = {
+    "today": {"ru": "📅 Сегодня", "lv": "📅 Šodien", "en": "📅 Today"},
+    "tomorrow": {"ru": "📅 Завтра", "lv": "📅 Rīt", "en": "📅 Tomorrow"},
+    "week": {"ru": "🗓 Неделя", "lv": "🗓 Nedēļa", "en": "🗓 Week"},
+    "next_week": {"ru": "🗓 Следующая неделя", "lv": "🗓 Nākamā nedēļa", "en": "🗓 Next week"},
+    "setup": {"ru": "Выбери программу в боте", "lv": "Izvēlies programmu botā", "en": "Pick your program in the bot"},
+}
+
+
+def _inline_html_to_plain(text: str, limit: int = 120) -> str:
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    return " · ".join(lines[1:4])[:limit] if len(lines) > 1 else plain[:limit]
+
+
+def _inline_parse(q: str):
+    """Return list of ("day", date) / ("week", offset) items the query asks for."""
+    today = datetime.now(TIMEZONE).date()
+    q = q.strip().lower()
+    if not q:
+        return [("day", today), ("day", today + timedelta(days=1)), ("week", 0)]
+    for delta, words in INLINE_DAY_WORDS.items():
+        if any(q.startswith(w) for w in words):
+            return [("day", today + timedelta(days=delta))]
+    if any(q.startswith(w) for w in INLINE_NEXT_WEEK_WORDS):
+        return [("week", 1)]
+    if any(q.startswith(w) for w in INLINE_WEEK_WORDS):
+        return [("week", 0)]
+    for wday, prefixes in enumerate(INLINE_WEEKDAYS):
+        if any(q.startswith(pfx) for pfx in prefixes):
+            target = today - timedelta(days=today.weekday()) + timedelta(days=wday)
+            if target < today:
+                target += timedelta(days=7)
+            return [("day", target)]
+    return [("day", today), ("day", today + timedelta(days=1)), ("week", 0)]
+
+
+async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    iq = update.inline_query
+    user = iq.from_user
+    if is_user_blocked(user.id):
+        await iq.answer([], cache_time=300, is_personal=True)
+        return
+    lang = get_user_lang(user.id)
+    u = db.get_user(user.id)
+    if not u or not u.get("program_code"):
+        btn = InlineQueryResultsButton(
+            text=INLINE_LABELS["setup"].get(lang, INLINE_LABELS["setup"]["ru"]),
+            start_parameter="inline",
+        )
+        await iq.answer([], button=btn, cache_time=10, is_personal=True)
+        return
+
+    prog, sem = get_user_settings(user.id)
+    today = datetime.now(TIMEZONE).date()
+    results = []
+    for kind, val in _inline_parse(iq.query or ""):
+        if kind == "day":
+            text = get_schedule_for_date(val, prog, sem, lang=lang, user_id=user.id)
+            if val == today:
+                title = INLINE_LABELS["today"].get(lang)
+            elif val == today + timedelta(days=1):
+                title = INLINE_LABELS["tomorrow"].get(lang)
+            else:
+                title = f"📅 {locales.get_weekday_name(val.weekday(), lang)} {val.strftime('%d.%m')}"
+            rid = f"d{val.isoformat()}"
+        else:
+            text = get_full_week_schedule(prog, sem, lang=lang, user_id=user.id, week_offset=val)
+            if len(text) > 4000:
+                text = split_long_week_message(text)[0]
+            title = INLINE_LABELS["next_week" if val else "week"].get(lang)
+            rid = f"w{val}"
+        results.append(InlineQueryResultArticle(
+            id=rid,
+            title=title,
+            description=_inline_html_to_plain(text),
+            input_message_content=InputTextMessageContent(text, parse_mode="HTML"),
+        ))
+    await iq.answer(results, cache_time=60, is_personal=True)
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -3804,6 +3906,7 @@ def main():
     # Messages & Callbacks
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(InlineQueryHandler(handle_inline_query))
     app.add_error_handler(on_error)
 
     # Background Sync Schedule (silent background sync every 4h and 07:00 AM, NO spam monitor)
