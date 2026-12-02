@@ -34,7 +34,7 @@ async def run_node(command: dict) -> dict:
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=100)
     except asyncio.TimeoutError:
         await stop_proc(proc)
         return {"success": False, "error": "scraper timeout"}

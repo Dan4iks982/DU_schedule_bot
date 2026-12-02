@@ -5,6 +5,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import os
 import re
+import html
 import uuid
 import json
 import logging
@@ -26,6 +27,7 @@ from telegram import (
     InlineKeyboardMarkup,
     InlineKeyboardButton
 )
+from telegram.error import NetworkError
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -49,6 +51,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# httpx logs every getUpdates call at INFO, including the bot token in the URL.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def _timed(operation: str, started: float, **fields: Any) -> None:
     logger.info(
@@ -701,6 +705,7 @@ SCHEDULE_REFRESH_TASKS = {}
 SCRAPE_SEMAPHORE = asyncio.Semaphore(int(os.getenv("SCRAPER_CONCURRENCY", "1")))
 SCRAPE_LOCKS = {}
 SUBGROUPS_CACHE = {}
+SCRAPE_RETRY_SECONDS = int(os.getenv("SCRAPE_RETRY_SECONDS", "600"))
 
 class OutgoingMessageQueue:
     def __init__(self, bot, workers: int = 2, maxsize: int = 1000):
@@ -748,11 +753,19 @@ class ScraperWorkerClient:
                     cwd=str(BASE_DIR),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=None,  # inherit: goes to bot.log, and can't fill an unread pipe
                 )
             self.process.stdin.write((json.dumps(command) + "\n").encode())
             await self.process.stdin.drain()
-            line = await asyncio.wait_for(self.process.stdout.readline(), timeout=75)
+            try:
+                line = await asyncio.wait_for(self.process.stdout.readline(), timeout=120)
+            except asyncio.TimeoutError:
+                # Its late reply would be read as the answer to the next request,
+                # so drop this worker; the next request starts a fresh one.
+                self.process.kill()
+                await self.process.wait()
+                self.process = None
+                raise
             if not line:
                 raise RuntimeError("scraper worker exited without a response")
             return json.loads(line)
@@ -888,6 +901,10 @@ async def run_live_sync(prog_code: str = "D01B9", sem_num: int = 3):
                 started = time_module.perf_counter()
                 result = await _run_live_sync(prog_code, sem_num)
                 _timed("schedule_scrape", started, program=prog_code, semester=sem_num)
+                if not result[0]:
+                    # Keep serving the cached schedule and retry later, rather than
+                    # starting a new scrape on every request while LUIS is slow.
+                    EVENTS_CACHE_TIMES[key] = monotonic() - EVENTS_CACHE_TTL_SECONDS + SCRAPE_RETRY_SECONDS
                 return result
     finally:
         if SCHEDULE_REFRESH_TASKS.get(key) is current:
@@ -1762,7 +1779,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = locales.get_t(
         "start_welcome",
         user_lang,
-        name=user.first_name or "",
+        name=html.escape(user.first_name or ""),
         prog=prog_name,
         sem=sem_label,
         lang_name=lang_name
@@ -3681,6 +3698,13 @@ async def scheduled_sync_job(context: ContextTypes.DEFAULT_TYPE):
     else:
         logger.warning(f"LUIS scheduled sync warning: {count_or_err}")
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    err = context.error
+    if isinstance(err, NetworkError):
+        logger.warning("telegram_network_error: %s", err)
+        return
+    logger.error("Unhandled error while processing update", exc_info=err)
+
 def main():
     if not BOT_TOKEN:
         print("Error: BOT_TOKEN is not set in .env")
@@ -3727,6 +3751,7 @@ def main():
     # Messages & Callbacks
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_error_handler(on_error)
 
     # Background Sync Schedule (silent background sync every 4h and 07:00 AM, NO spam monitor)
     if app.job_queue:

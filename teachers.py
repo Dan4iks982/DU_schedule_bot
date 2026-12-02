@@ -99,7 +99,7 @@ async def _scrape_teacher_schedule(teacher_id: str, teacher_name: str) -> List[D
             stderr=asyncio.subprocess.PIPE
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=100)
         except asyncio.TimeoutError:
             proc.terminate()  # node exit hook kills its Chromium
             try:
@@ -114,6 +114,13 @@ async def _scrape_teacher_schedule(teacher_id: str, teacher_name: str) -> List[D
     except Exception as e:
         logger.error("Error scraping teacher schedule: %s", e)
 
+    # Scrape failed: an old schedule is better than an empty one.
+    if cache_file.exists():
+        try:
+            raw_cache = await asyncio.to_thread(cache_file.read_text, encoding="utf-8")
+            return json.loads(raw_cache)
+        except Exception:
+            pass
     return []
 
 async def scrape_teacher_schedule(teacher_id: str, teacher_name: str) -> List[Dict[str, Any]]:

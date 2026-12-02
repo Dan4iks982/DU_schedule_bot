@@ -12,7 +12,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(1));
 setTimeout(() => {
   console.log(JSON.stringify({ success: false, error: 'watchdog timeout' }));
   process.exit(1);
-}, Number(process.env.SCRAPER_DEADLINE_MS || 50000)).unref();
+}, Number(process.env.SCRAPER_DEADLINE_MS || 90000)).unref();
 
 const DATA_DIR = path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -34,6 +34,13 @@ async function scrapeProgram(progCode = 'D01B9', semNum = '3') {
 
   try {
     const page = await browser.newPage();
+    // Only the DOM and XHR matter; skipping images/fonts/CSS cuts load time.
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+      const t = req.resourceType();
+      if (t === 'image' || t === 'font' || t === 'media' || t === 'stylesheet') req.abort();
+      else req.continue();
+    });
     await page.setViewport({ width: 1400, height: 1000 });
 
     await page.goto('https://luis.lu.lv/pls/du/pub_nod.main?l=1&p_au=D&p_mg=FO0064#skatit', {

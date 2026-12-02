@@ -7,6 +7,8 @@ import subprocess
 import logging
 import shutil
 import secrets
+import hmac
+import time as time_module
 from datetime import datetime, date, time, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -29,6 +31,7 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger("web_admin")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TIMEZONE = ZoneInfo("Europe/Riga")
 BASE_DIR = Path(__file__).parent
@@ -99,6 +102,8 @@ WEEKDAY_RU = {
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 bot_process: Optional[subprocess.Popen] = None
+bot_log_fp = None
+LOG_MAX_BYTES = int(os.getenv("BOT_LOG_MAX_BYTES", str(20 * 1024 * 1024)))
 bot_started_at: Optional[datetime] = None
 is_manually_stopped = False
 
@@ -161,13 +166,16 @@ def set_maintenance_mode(enabled: bool):
     save_json(CONFIG_FILE, cfg)
 
 def start_bot_process():
-    global bot_process, bot_started_at, is_manually_stopped
+    global bot_process, bot_started_at, is_manually_stopped, bot_log_fp
     if bot_process and bot_process.poll() is None:
         return "Already running"
 
     is_manually_stopped = False
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    log_fp = open(LOG_FILE, "a", encoding="utf-8")
+    rotate_log_if_needed()
+    if bot_log_fp:
+        bot_log_fp.close()
+    log_fp = bot_log_fp = open(LOG_FILE, "a", encoding="utf-8")
 
     python_bin = sys.executable
     logger.info(f"Starting bot process with {python_bin}...")
@@ -180,6 +188,16 @@ def start_bot_process():
     )
     bot_started_at = datetime.now(TIMEZONE)
     return "Started"
+
+def rotate_log_if_needed():
+    """Keep bot.log bounded. The bot appends (O_APPEND), so truncating in place is safe."""
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_MAX_BYTES:
+            shutil.copyfile(LOG_FILE, LOG_FILE.with_name(LOG_FILE.name + ".1"))
+            with open(LOG_FILE, "r+b") as f:
+                f.truncate(0)
+    except OSError as e:
+        logger.warning("log rotation failed: %s", e)
 
 def stop_bot_process():
     global bot_process, is_manually_stopped
@@ -395,6 +413,7 @@ def get_live_radar(prog_code: str = "D01B9"):
 async def watchdog_task():
     while True:
         await asyncio.sleep(5)
+        await asyncio.to_thread(rotate_log_if_needed)
         if not is_manually_stopped:
             if bot_process is None or bot_process.poll() is not None:
                 logger.warning("Bot process died unexpectedly, restarting...")
@@ -498,7 +517,7 @@ async def api_sync():
             stderr=asyncio.subprocess.PIPE
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=100)
         except asyncio.TimeoutError:
             proc.terminate()  # node exit hook kills its Chromium
             try:
@@ -1282,7 +1301,9 @@ class LoginRequest(BaseModel):
 def api_auth_login(req: LoginRequest):
     login_clean = req.login.strip().lower()
     for lk, acc in ADMIN_ACCOUNTS.items():
-        if lk.lower() == login_clean and acc["password"] == req.password.strip():
+        if lk.lower() == login_clean and acc["password"] and hmac.compare_digest(
+            acc["password"].encode(), req.password.strip().encode()
+        ):
             token = secrets.token_urlsafe(32)
             session_info = {
                 "login": lk,
@@ -1300,6 +1321,7 @@ def api_auth_login(req: LoginRequest):
                 "token": token,
                 "admin": session_info
             }
+    time_module.sleep(1)  # slow down password guessing (sync endpoint runs in a thread)
     raise HTTPException(status_code=401, detail="Неверный логин или пароль администратора")
 
 @app.get("/api/auth/me")
@@ -1630,9 +1652,12 @@ def api_logs():
     if not LOG_FILE.exists():
         return {"logs": "Логи пока пусты..."}
     try:
-        with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-            return {"logs": "".join(lines[-200:])}
+        # Read only the tail: the file can be large.
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 256 * 1024))
+            tail = f.read().decode("utf-8", errors="ignore")
+        return {"logs": "".join(tail.splitlines(keepends=True)[-200:])}
     except Exception as e:
         return {"logs": f"Ошибка чтения логов: {e}"}
 
