@@ -4,6 +4,7 @@ Supports Russian (ru), Latvian (lv), and English (en).
 """
 
 import re
+import html
 from typing import Dict, Any, List, Optional
 
 LANG_NAMES = {
@@ -963,11 +964,12 @@ def format_ticket_reply(
         else:
             label = get_t("ticket_label_support", lang, ticket_id=ticket_id)
 
-    header = get_t("ticket_reply_header", lang, sender=sender, label=label)
+    # Both texts are plain user/admin input going into an HTML message.
+    header = get_t("ticket_reply_header", lang, sender=html.escape(sender), label=label)
     quote_block = ""
     if orig_text and orig_text.strip():
-        quote_block = get_t("ticket_quote_header", lang, orig_text=orig_text.strip())
-    body = get_t("ticket_reply_body_title", lang, reply_text=reply_text.strip())
+        quote_block = get_t("ticket_quote_header", lang, orig_text=html.escape(orig_text.strip()))
+    body = get_t("ticket_reply_body_title", lang, reply_text=html.escape(reply_text.strip()))
     return f"{header}{quote_block}{body}"
 
 

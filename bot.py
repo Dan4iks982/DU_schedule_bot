@@ -6,6 +6,7 @@ if hasattr(sys.stdout, "reconfigure"):
 import os
 import re
 import html
+import hmac
 import uuid
 import json
 import logging
@@ -462,27 +463,9 @@ def get_user_settings(user_id: int):
 def set_user_program(user_id: int, prog_code: str):
     prog_name = PROGRAMS.get(prog_code, prog_code)
     db.set_user_program(user_id, prog_code, prog_name=prog_name)
-    # Sync with users.json
-    users = load_json(USERS_FILE, {})
-    val = users.get(str(user_id))
-    if isinstance(val, dict):
-        val["program"] = prog_code
-    else:
-        val = {"program": prog_code, "semester": DEFAULT_SEMESTER}
-    users[str(user_id)] = val
-    save_json(USERS_FILE, users)
 
 def set_user_semester(user_id: int, sem_num: int):
     db.set_user_semester(user_id, sem_num)
-    # Sync with users.json
-    users = load_json(USERS_FILE, {})
-    val = users.get(str(user_id))
-    if isinstance(val, dict):
-        val["semester"] = sem_num
-    else:
-        val = {"program": DEFAULT_PROGRAM, "semester": sem_num}
-    users[str(user_id)] = val
-    save_json(USERS_FILE, users)
 
 def get_system_telemetry():
     telemetry = {
@@ -1551,14 +1534,14 @@ def search_schedule(query: str, prog_code: str = "D01B9", sem_num: int = 3, lang
             matched.append(ev)
 
     if not matched:
-        return locales.get_t("find_not_found", lang, q=query)
+        return locales.get_t("find_not_found", lang, q=html.escape(query))
 
     matched.sort(key=lambda x: (x["date"], x["time"]))
     now_d = datetime.now(TIMEZONE).date()
     upcoming = [e for e in matched if e["date"] >= now_d]
     res_list = upcoming[:6] if upcoming else matched[:6]
 
-    res = locales.get_t("find_results_title", lang, q=query, count=len(matched))
+    res = locales.get_t("find_results_title", lang, q=html.escape(query), count=len(matched))
     for ev in res_list:
         date_str = ev["date"].strftime("%d.%m.%Y")
         wname = locales.get_weekday_name(ev["weekday"], lang)
@@ -2090,7 +2073,7 @@ async def process_teacher_search(update: Update, context: ContextTypes.DEFAULT_T
 
     matches = teachers.find_teachers(q)
     if not matches:
-        not_found_msg = locales.get_t("teacher_not_found", user_lang, q=q)
+        not_found_msg = locales.get_t("teacher_not_found", user_lang, q=html.escape(q))
         await update.message.reply_text(
             not_found_msg,
             parse_mode="HTML"
@@ -2262,10 +2245,17 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if args:
         login_input = args[0]
         pass_input = args[1] if len(args) > 1 else ""
-        
-        # Check login & password
+        # The command carries a password: don't leave it in the chat history.
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+
+        # Check login & password (empty configured password never matches)
         for lk, acc in ADMIN_ACCOUNTS.items():
-            if lk.lower() == login_input.lower() and acc["password"] == pass_input:
+            if lk.lower() == login_input.lower() and acc["password"] and hmac.compare_digest(
+                acc["password"].encode(), pass_input.encode()
+            ):
                 admin_profile = acc
                 break
                 
@@ -2276,8 +2266,10 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Вы успешно авторизованы как <b>{admin_profile['role']}</b> под логином <code>{login_input}</code>.",
                 parse_mode="HTML"
             )
-        elif (len(args) >= 2 and args[0].upper() == SECRET_ADMIN_PASSCODE and args[1] == SECRET_ADMIN_KEY) or \
-             (len(args) == 1 and args[0] in [SECRET_ADMIN_KEY, f"{SECRET_ADMIN_PASSCODE}:{SECRET_ADMIN_KEY}"]):
+        elif SECRET_ADMIN_PASSCODE and SECRET_ADMIN_KEY and (
+            (len(args) >= 2 and args[0].upper() == SECRET_ADMIN_PASSCODE and args[1] == SECRET_ADMIN_KEY)
+            or (len(args) == 1 and args[0] in [SECRET_ADMIN_KEY, f"{SECRET_ADMIN_PASSCODE}:{SECRET_ADMIN_KEY}"])
+        ):
             add_admin(user.id)
             await update.message.reply_text("🎉 <b>Секретный код и пароль приняты!</b> Доступ предоставлен.", parse_mode="HTML")
         else:
@@ -2445,6 +2437,53 @@ async def cmd_broadcast_from(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     db.record_message(sender, "Рассылка", f"{sent} чатов", text, "ok", "outgoing")
     await update.message.reply_text(f"✅ Рассылка от имени «{sender}» поставлена в очередь: {sent} чатов.")
+
+async def cmd_patchnote(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/patchnote [test] Заголовок | Текст — release note with an ack button and read stats."""
+    user = update.effective_user
+    if not is_user_admin(user.id):
+        await update.message.reply_text("⛔ Доступ только для администраторов.")
+        return
+    parts = (update.message.text or "").split(maxsplit=1)  # keeps line breaks in the text
+    body = parts[1].strip() if len(parts) > 1 else ""
+    is_test = body.lower().startswith("test ")
+    if is_test:
+        body = body[5:].strip()
+    if "|" not in body:
+        await update.message.reply_text(
+            "⚠️ Формат: <code>/patchnote Заголовок | Текст</code>\n"
+            "Тест только себе: <code>/patchnote test Заголовок | Текст</code>",
+            parse_mode="HTML",
+        )
+        return
+    title, text = (p.strip() for p in body.split("|", 1))
+    if not title or not text:
+        await update.message.reply_text("⚠️ Нужны и заголовок, и текст.")
+        return
+
+    if is_test:
+        targets = [user.id]
+    else:
+        targets = [
+            u["user_id"] for u in db.get_all_users()
+            if not u.get("is_blocked") and not u.get("bot_blocked_by_user")
+        ]
+    btn_text = "👍 Понятно"
+    pn_id = db.create_patchnote(
+        title=title, content=text, button_text=btn_text, is_silent=True, is_test=is_test,
+        sender_name=user.first_name or "Даниил", total_sent=len(targets),
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(btn_text, callback_data=f"pn_ack_{pn_id}")]])
+    outgoing = get_outgoing_queue(context.bot)
+    queued = 0
+    for uid in targets:
+        if await outgoing.enqueue(chat_id=uid, text=f"📢 <b>{title}</b>\n\n{text}", parse_mode="HTML",
+                                  reply_markup=kb, disable_notification=True):
+            queued += 1
+    await update.message.reply_text(
+        f"✅ Патчноут #{pn_id} {'(тест) ' if is_test else ''}поставлен в очередь: {queued} получателей. "
+        f"Охват — в /admin → «Последний релиз»."
+    )
 
 async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -2692,12 +2731,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         type_header = "🆘 <b>#ОБРАЩЕНИЕ_В_ПОДДЕРЖКУ</b>" if ticket_type == "support" else "💡 <b>#ПРЕДЛОЖЕНИЕ_ПО_УЛУЧШЕНИЮ</b>"
         group_card = (
             f"{type_header} <b>(Тикет #{ticket_id})</b>\n\n"
-            f"👤 <b>От:</b> {user.first_name} {f'(@{user.username})' if user.username else ''}\n"
+            f"👤 <b>От:</b> {html.escape(user.first_name or '')} {f'(@{user.username})' if user.username else ''}\n"
             f"🆔 <b>ID студента:</b> <code>{user.id}</code>\n"
             f"🎓 <b>Программа:</b> {prog_name} ({sem_label})\n"
             f"🌐 <b>Язык:</b> {user_lang.upper()}\n"
             f"⚠️ <b>Предупреждений:</b> {warnings}/3\n\n"
-            f"💬 <b>Сообщение:</b>\n{text}"
+            f"💬 <b>Сообщение:</b>\n{html.escape(text)}"
         )
 
         btn_row2 = [InlineKeyboardButton(f"⚠️ Предупреждение ({warnings+1}/3)", callback_data=f"grp_warn_{user.id}_{ticket_id}")]
@@ -2828,11 +2867,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Callbacks Handler ---
 
+# Callback branches that show their own toast/alert answer the query themselves:
+# Telegram accepts only one answer per callback query.
+OWN_ANSWER_PREFIXES = ("pn_ack_", "grp_", "adm_tk_cls_", "adm_pn_test_", "adm_del_ovr_", "vip_econ_")
+OWN_ANSWER_EXACT = {"toggle_notif", "cfg_subgroup", "cfg_subgroup_single", "brd_do_send"}
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     user_id = query.from_user.id
-    data = query.data
+    data = query.data or ""
+    if not (data.startswith(OWN_ANSWER_PREFIXES) or data in OWN_ANSWER_EXACT):
+        await query.answer()
 
     if is_user_blocked(user_id):
         await query.message.reply_text("⛔ Доступ к боту ограничен администратором.")
@@ -3024,6 +3069,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prog, sem = get_user_settings(user_id)
         subgroups = get_program_subgroups(prog, sem)
         if len(subgroups) > 1:
+            await query.answer()
             subgroup = db.get_user_subgroup(user_id)
             prog_name = PROGRAM_SHORT.get(prog, PROGRAMS.get(prog, prog)) if user_lang == "ru" else PROGRAMS.get(prog, prog)
             sem_label = locales.get_semester_label(sem, user_lang)
@@ -3070,7 +3116,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-    # Group Moderation Actions
+    # Group Moderation Actions (warn/block buttons: support group or bot admins only)
+    elif data.startswith("grp_") and not (query.message.chat.id == SUPPORT_GROUP_ID or is_user_admin(user_id)):
+        await query.answer("⛔ Только для поддержки.", show_alert=True)
+
     elif data.startswith("grp_reply_"):
         await query.answer("💡 Чтобы ответить студенту, просто используйте функцию Reply (Ответить) в Telegram на сообщение с тикетом выше!", show_alert=True)
 
@@ -3219,7 +3268,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             uname = f"@{u['username']}" if u.get("username") else f"ID {u['user_id']}"
             course = u.get("course", 2)
             prog = u.get("program_code", "D01B9")
-            text += f"• <b>{u.get('first_name') or 'Студент'}</b> ({uname}) — <b>{course} курс</b> ({prog})\n  └ {badge}{action_desc}\n"
+            text += f"• <b>{html.escape(u.get('first_name') or 'Студент')}</b> ({uname}) — <b>{course} курс</b> ({prog})\n  └ {badge}{action_desc}\n"
         await query.message.reply_text(text, parse_mode="HTML")
 
     elif data == "adm_feature_stats" or data == "adm_stats":
@@ -3263,7 +3312,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         await query.message.reply_text(
             "📢 <b>Быстрая рассылка из Telegram:</b>\n\n"
-            "Выберите целевую аудиторию для рассылки, либо используйте веб-панель (порт 8085) для точечной настройки с опросами:",
+            "Выберите целевую аудиторию для рассылки:",
             parse_mode="HTML",
             reply_markup=kb
         )
@@ -3371,6 +3420,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         admin_name = update.effective_user.first_name or "Даниил"
         
         sent = 0
+        await query.answer()
         status_msg = await query.message.reply_text("⏳ <i>Отправка рассылки студентам...</i>", parse_mode="HTML")
         outgoing = get_outgoing_queue(context.bot)
         for u in target_users:
@@ -3414,7 +3464,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🎫 <b>Тикет #{tid} ({t['ticket_type']})</b>\n"
                 f"👤 Студент: <code>{t['user_id']}</code> | {date_s}\n"
                 f"Статус: <b>{status_icon}</b>\n"
-                f"💬 «{t['message_text'][:100]}»"
+                f"💬 «{html.escape(t['message_text'][:100])}»"
             )
             kb = InlineKeyboardMarkup([
                 [
@@ -3448,7 +3498,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         pns = db.get_patchnotes(limit=1)
         if not pns:
-            await query.message.reply_text("📢 Патчноуты еще не публиковались. Вы можете создать первый в веб-панели (порт 8085).", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад в админку", callback_data="adm_back")]]))
+            await query.message.reply_text("📢 Патчноуты еще не публиковались. Создать: /patchnote Заголовок | Текст", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад в админку", callback_data="adm_back")]]))
             return
         pn = pns[0]
         title = pn.get("title", "Обновление бота")
@@ -3490,6 +3540,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer("✅ Тестовый патчноут отправлен вам в чат без звука!", show_alert=True)
             except Exception as e:
                 await query.answer(f"Ошибка: {e}", show_alert=True)
+        else:
+            await query.answer("Патчноут не найден", show_alert=True)
 
     elif data == "adm_overrides":
         if not is_user_admin(user_id):
@@ -3497,7 +3549,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         overrides = load_json(OVERRIDES_FILE, [])
         if not overrides:
             await query.message.reply_text(
-                "🛠️ <b>Активные ручные правки расписания:</b>\n\nПравок нет. Вы можете добавить их через веб-панель (порт 8085).",
+                "🛠️ <b>Активные ручные правки расписания:</b>\n\nПравок нет.",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад в админку", callback_data="adm_back")]])
             )
@@ -3562,7 +3614,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for u in users_list:
             b_mark = " [⛔ БАН]" if u.get("is_blocked") else ""
             res += (
-                f"• <b>{u.get('first_name') or 'ID ' + str(u['user_id'])}</b> (@{u.get('username') or '—'}){b_mark}\n"
+                f"• <b>{html.escape(u.get('first_name') or 'ID ' + str(u['user_id']))}</b> (@{u.get('username') or '—'}){b_mark}\n"
                 f"  ID: <code>{u['user_id']}</code> | Курс: {u.get('program_code', 'D01B9')} ({u.get('semester', 3)} сем.)\n"
             )
         res += "\n<i>Управление: <code>/block &lt;id&gt;</code> или <code>/unblock &lt;id&gt;</code></i>"
@@ -3577,8 +3629,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "<code>/broadcast Текст объявления</code>\n\n"
             "2. <b>Рассылка с выбором имени отправителя:</b>\n"
             "<code>/broadcast_from Даниил | Завтра пара онлайн в Teams</code>\n\n"
-            "3. <b>Через веб-панель:</b>\n"
-            "Раздел «Массовые объявления» на порту 8085.",
+            "3. <b>Патчноут с кнопкой «Понятно» и статистикой прочтений:</b>\n"
+            "<code>/patchnote Заголовок | Текст</code> (всем) или <code>/patchnote test Заголовок | Текст</code> (только себе)",
             parse_mode="HTML"
         )
 
@@ -3745,6 +3797,7 @@ def main():
     app.add_handler(CommandHandler("reply", cmd_reply))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("broadcast_from", cmd_broadcast_from))
+    app.add_handler(CommandHandler("patchnote", cmd_patchnote))
     app.add_handler(CommandHandler("block", cmd_block))
     app.add_handler(CommandHandler("unblock", cmd_unblock))
 

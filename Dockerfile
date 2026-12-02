@@ -25,7 +25,7 @@ WORKDIR /app
 
 # Install Python requirements
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt fastapi "uvicorn[standard]"
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Install Node requirements
 COPY package.json .
@@ -34,6 +34,5 @@ RUN npm install --omit=dev
 # Copy application files
 COPY . .
 
-EXPOSE 8085
 
-CMD ["python", "web_admin.py"]
+CMD ["python", "bot.py"]
