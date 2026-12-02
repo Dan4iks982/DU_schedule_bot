@@ -11,6 +11,17 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 
+async def stop_proc(proc) -> None:
+    """SIGTERM first so node's exit hook kills its Chromium, then SIGKILL."""
+    if proc.returncode is not None:
+        return
+    proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+
 async def run_node(command: dict) -> dict:
     args = [str(command.get("program", "D01B9")), str(command.get("semester", 3))]
     if command.get("teacher_id"):
@@ -25,8 +36,7 @@ async def run_node(command: dict) -> dict:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await stop_proc(proc)
         return {"success": False, "error": "scraper timeout"}
     lines = stdout.decode("utf-8", errors="ignore").splitlines()
     for line in reversed(lines):

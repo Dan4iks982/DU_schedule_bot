@@ -497,7 +497,15 @@ async def api_sync():
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            proc.terminate()  # node exit hook kills its Chromium
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+            raise
         out_str = stdout.decode("utf-8", errors="ignore")
         if proc.returncode == 0 and "success\":true" in out_str:
             stop_bot_process()

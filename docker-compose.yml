@@ -2,6 +2,7 @@ services:
   lu-schedule-bot:
     build: .
     container_name: lu_schedule_bot
+    init: true
     restart: unless-stopped
     env_file:
       - .env

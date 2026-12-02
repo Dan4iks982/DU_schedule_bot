@@ -2,6 +2,18 @@ const puppeteer = require('puppeteer-core');
 const fs = require('fs');
 const path = require('path');
 
+// Puppeteer starts Chromium detached, so it outlives node if node is killed.
+// Kill our browser on every exit path and enforce a hard deadline below the
+// Python-side timeout, so a slow LUIS page can never leak a browser.
+let activeBrowser = null;
+const killBrowser = () => { try { activeBrowser?.process()?.kill('SIGKILL'); } catch {} };
+process.on('exit', killBrowser);
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(1));
+setTimeout(() => {
+  console.log(JSON.stringify({ success: false, error: 'watchdog timeout' }));
+  process.exit(1);
+}, Number(process.env.SCRAPER_DEADLINE_MS || 50000)).unref();
+
 const DATA_DIR = path.join(__dirname, 'data');
 const TEACHERS_DIR = path.join(DATA_DIR, 'teachers');
 if (!fs.existsSync(TEACHERS_DIR)) {
@@ -19,6 +31,7 @@ async function scrapeTeacher(teacherId, teacherName) {
     headless: 'new',
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
   });
+  activeBrowser = browser;
 
   try {
     const page = await browser.newPage();
