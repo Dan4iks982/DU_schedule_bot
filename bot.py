@@ -3778,9 +3778,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- Background Schedule Monitor Job (Cancellations & Reschedules) ---
 
 # SCHEDULE_ALERTS_MODE: "all" = every student with alerts on, "test" = only TEST_ALERT_USER_IDS, "off" = job not scheduled
-SCHEDULE_ALERTS_MODE = os.getenv("SCHEDULE_ALERTS_MODE", "all").strip().lower()
+SCHEDULE_ALERTS_MODE = os.getenv("SCHEDULE_ALERTS_MODE", "test").strip().lower()
 if SCHEDULE_ALERTS_MODE not in ("all", "test", "off"):
-    SCHEDULE_ALERTS_MODE = "all"
+    SCHEDULE_ALERTS_MODE = "test"
 SCHEDULE_ALERTS_INTERVAL_MINUTES = max(5, int(os.getenv("SCHEDULE_ALERTS_INTERVAL_MINUTES", "30")))
 # Only alert about classes from now up to this many days ahead, so old changes are never pushed
 SCHEDULE_ALERTS_DAYS_AHEAD = max(1, int(os.getenv("SCHEDULE_ALERTS_DAYS_AHEAD", "7")))
