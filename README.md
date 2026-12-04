@@ -7,27 +7,31 @@
   <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-critical?style=for-the-badge" alt="License" />
 </p>
 
-An automated, asynchronous Telegram assistant and administrative dashboard designed for real-time schedule tracking, automated notifications, and academic schedule management.
+A Telegram bot for Daugavpils University timetables. It scrapes the LU LUIS schedule, caches it, and answers students in private chats and through inline mode.
 
 ---
 
-## ⚡ Key Features
+## ⚡ Features
 
-- **Automated Schedule Scraping:** Real-time ingestion and synchronization of academic schedule data.
-- **Multilingual Support:** Fully localized experience with support for Latvian (LV), Russian (RU), and English (EN).
-- **Interactive Web Admin Panel:** Built-in web portal for telemetry, database inspection, and broadcast notifications.
-- **Production-Ready Deployment:** Packaged with Docker and Docker Compose for high availability and zero-downtime execution.
-- **Intelligent Notification Engine:** Automated reminders for upcoming lectures and schedule shifts.
+- **Schedule lookups:** `/today`, `/tomorrow`, `/week`, `/next` and `/now` for the student's saved study program and semester.
+- **Inline mode:** type the bot's username in any chat to share today's, tomorrow's or a given day's schedule without adding the bot (the program is set up once in a private chat).
+- **Search:** `/find` searches the schedule, `/teacher` finds a lecturer's classes.
+- **Private chats only:** if the bot is added to a group, it says so and leaves.
+- **Multilingual:** Latvian (LV), Russian (RU) and English (EN), chosen in `/settings`.
+- **Background sync:** the schedule is refreshed every 4 hours and at 07:00 (Europe/Riga); `/sync` forces a refresh.
+- **Support inbox:** students can message support from the bot; admins answer with `/reply`.
+- **Admin commands (in Telegram):** `/admin` login, `/broadcast`, `/broadcast_from`, `/patchnote [test] Title | Text`, `/block`, `/unblock`.
+
+There is no web admin panel: all administration happens through Telegram commands.
 
 ---
 
 ## 🛠 Tech Stack
 
-- **Backend:** Python 3.12, Asyncio, `python-telegram-bot`, `aiohttp`
-- **Scraper Pipeline:** Node.js, Headless Browser automation
-- **Web Interface:** HTML5, CSS3, Modern JavaScript
-- **Storage:** Relational database with connection pooling and automated backups
-- **Observability:** Datadog monitoring integration
+- **Bot:** Python 3.11, `python-telegram-bot` 22 (job queue on APScheduler)
+- **Scrapers:** Node.js with `puppeteer-core` and system Chromium, run through `scraper_worker.py`
+- **Storage:** SQLite (WAL mode) plus JSON catalogs in `data/`
+- **Deployment:** Docker and Docker Compose
 
 ## Deployment and secrets
 
@@ -38,11 +42,19 @@ Copy-Item .env.example .env
 docker compose up -d --build
 ```
 
-`BOT_TOKEN`, administrator passwords, and bot passcodes are never committed to the repository. The admin API requires the `X-Admin-Token` returned by its login endpoint, and CORS is restricted by `ADMIN_CORS_ORIGINS`. Revoke and regenerate any credentials that were previously exposed in repository history.
+| Variable | Purpose |
+| --- | --- |
+| `BOT_TOKEN` | Telegram bot token from BotFather |
+| `ADMIN_DANIK_ROOT_PASSWORD`, `ADMIN_SINICA_PASSWORD` | Passwords for the `/admin <login> <password>` command; an empty value disables that login |
+| `ADMIN_PASSCODE`, `ADMIN_KEY` | Secret `/admin` path; only active when both are set |
+| `MASTER_ADMIN_IDS` | Comma-separated Telegram user IDs that are always admins |
+| `SCHEDULE_CACHE_TTL_SECONDS` | Schedule cache lifetime, default `3600` |
+| `SCRAPER_CONCURRENCY` | Parallel scraper runs, default `1` |
+| `PUPPETEER_EXECUTABLE_PATH` | Chromium path, default `/usr/bin/chromium` |
 
-Schedule responses use a one-hour stale-while-revalidate cache by default (`SCHEDULE_CACHE_TTL_SECONDS=3600`), with concurrent refreshes deduplicated per program/semester. Scraping is isolated behind `scraper_worker.py` and limited by `SCRAPER_CONCURRENCY` (default `1`) to avoid Chromium memory spikes. High-churn bot state is migrated into SQLite's `app_state` table while legacy JSON files remain available for rollback compatibility. Broadcasts use a bounded, rate-limited queue. The `/health` endpoint is available for liveness checks.
+Tokens, passwords and passcodes are never committed to the repository. Revoke and regenerate any credentials that were previously exposed in repository history.
 
-SQLite uses WAL mode and a bounded busy timeout; PostgreSQL pooling is not currently part of this deployment.
+Schedule responses use a stale-while-revalidate cache, with concurrent refreshes deduplicated per program and semester. Scraping is limited by `SCRAPER_CONCURRENCY` to avoid Chromium memory spikes. High-churn bot state lives in SQLite's `app_state` table, while legacy JSON files remain for rollback compatibility. Broadcasts use a bounded, rate-limited queue. Docker restarts the bot if it exits (`restart: unless-stopped`) and rotates its logs (10 MB x 3).
 
 ---
 
