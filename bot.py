@@ -716,6 +716,15 @@ class OutgoingMessageQueue:
                 self.queue.task_done()
                 await asyncio.sleep(0.05)
 
+    async def enqueue_wait(self, timeout: float = 30.0, **message) -> bool:
+        """Like enqueue, but waits for room instead of dropping when the queue is full."""
+        try:
+            await asyncio.wait_for(self.queue.put(message), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            logger.warning("queued_message_dropped reason=queue_timeout chat_id=%s", message.get("chat_id"))
+            return False
+
     async def enqueue(self, **message) -> bool:
         try:
             self.queue.put_nowait(message)
@@ -1619,6 +1628,12 @@ def get_settings_keyboard(current_prog: str, current_sem: int, lang: str = "ru",
         rows.append([
             InlineKeyboardButton(lbl_single, callback_data="cfg_subgroup_single")
         ])
+
+    notif_on = db.get_user_notifications_enabled(user_id) if user_id else True
+    notif_status = locales.get_t("notifications_status_on" if notif_on else "notifications_status_off", lang)
+    rows.append([
+        InlineKeyboardButton(f"{locales.get_t('btn_notifications', lang)}: {notif_status}", callback_data="toggle_notif")
+    ])
 
     rows.extend([
         [
@@ -3762,83 +3777,130 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- Background Schedule Monitor Job (Cancellations & Reschedules) ---
 
+# SCHEDULE_ALERTS_MODE: "all" = every student with alerts on, "test" = only TEST_ALERT_USER_IDS, "off" = job not scheduled
+SCHEDULE_ALERTS_MODE = os.getenv("SCHEDULE_ALERTS_MODE", "all").strip().lower()
+if SCHEDULE_ALERTS_MODE not in ("all", "test", "off"):
+    SCHEDULE_ALERTS_MODE = "all"
+SCHEDULE_ALERTS_INTERVAL_MINUTES = max(5, int(os.getenv("SCHEDULE_ALERTS_INTERVAL_MINUTES", "30")))
+# Only alert about classes from now up to this many days ahead, so old changes are never pushed
+SCHEDULE_ALERTS_DAYS_AHEAD = max(1, int(os.getenv("SCHEDULE_ALERTS_DAYS_AHEAD", "7")))
+SCHEDULE_ALERTS_START = time(7, 30)
+SCHEDULE_ALERTS_END = time(21, 0)
+
+
+def _event_start(ev) -> Optional[datetime]:
+    d = ev.get("date")
+    if not d:
+        return None
+    try:
+        hh, mm = (ev.get("time") or "00:00").split(":")[:2]
+        return datetime.combine(d, time(int(hh), int(mm)), tzinfo=TIMEZONE)
+    except (ValueError, TypeError):
+        return datetime.combine(d, time(0, 0), tzinfo=TIMEZONE)
+
+
+def find_upcoming_changes(events: list, now: datetime, days_ahead: int) -> list:
+    """Return (event, change_type) for cancelled/rescheduled classes that haven't started yet."""
+    horizon = now.date() + timedelta(days=days_ahead)
+    found = []
+    for ev in events:
+        if ev.get("is_moved_away") or ev.get("is_calendar_note"):
+            continue
+        if ev.get("is_cancelled"):
+            change_type = "cancelled"
+        elif ev.get("is_rescheduled"):
+            change_type = "rescheduled"
+        else:
+            continue
+        start_dt = _event_start(ev)
+        if start_dt is None or start_dt < now or start_dt.date() > horizon:
+            continue
+        found.append((ev, change_type))
+    found.sort(key=lambda item: _event_start(item[0]))
+    return found
+
+
+def change_hash_for(prog_code: str, sem_num: int, ev, change_type: str) -> str:
+    ch_date = ev["date"].strftime("%d.%m.%Y") if ev.get("date") else ""
+    return f"{prog_code}_{sem_num}_{ev.get('id') or 'unknown'}_{change_type}_{ch_date}_{ev.get('time', '')}"
+
+
+def build_change_alert(changes: list, prog_code: str, sem_num: int, lang: str) -> str:
+    """One message per student per run, listing every new change that applies to them."""
+    prog_label = PROGRAM_SHORT.get(prog_code, PROGRAMS.get(prog_code, prog_code)) if lang == "ru" else PROGRAMS.get(prog_code, prog_code)
+    sem_label = locales.get_semester_label(sem_num, lang)
+    blocks = []
+    for ev, change_type in changes:
+        title = locales.get_t("auto_alert_cancel_title" if change_type == "cancelled" else "auto_alert_resched_title", lang)
+        ch_date = ev["date"].strftime("%d.%m.%Y") if ev.get("date") else ""
+        blocks.append(f"{title}\n📅 <b>{ch_date}</b>\n{format_event(ev, lang=lang)}")
+    header = f"🎓 <b>{html.escape(f'{prog_label} ({sem_label})')}</b>"
+    return header + "\n\n" + "\n\n".join(blocks)
+
+
 async def schedule_monitor_job(context: ContextTypes.DEFAULT_TYPE):
     """
-    Periodic job (every 30 mins) checking active programs/semesters for cancellations or reschedules.
-    Sends targeted push notifications to students of the affected group.
+    Periodic job checking the programs students follow for cancellations or reschedules.
+    Sends one alert per student (filtered to their subgroup) for every new change in the
+    next SCHEDULE_ALERTS_DAYS_AHEAD days. Students can turn alerts off in /settings.
     """
     now = datetime.now(TIMEZONE)
-    # Run on weekdays (Monday 0 - Friday 4) between 07:30 and 19:30
-    if now.weekday() >= 5:
-        return
-    if not (time(7, 30) <= now.time() <= time(19, 30)):
+    if now.weekday() == 5:
+        return  # Saturday off; Sunday still runs so Monday changes arrive the evening before
+    if not (SCHEDULE_ALERTS_START <= now.time() <= SCHEDULE_ALERTS_END):
         return
 
-    active_groups = await asyncio.to_thread(db.get_active_programs_and_semesters)
-    logger.info(f"Schedule monitor job: checking {len(active_groups)} active groups...")
+    raw_groups = await asyncio.to_thread(db.get_active_programs_and_semesters)
+    # Spring and autumn semesters share one LUIS timetable (SEMESTER_MAP), so scrape each once.
+    groups: Dict[Tuple[str, int], set] = {}
+    for prog_code, sem_num in raw_groups:
+        groups.setdefault((prog_code, SEMESTER_MAP.get(sem_num, sem_num)), set()).add(sem_num)
+    logger.info("schedule_monitor: checking %s groups (mode=%s)", len(groups), SCHEDULE_ALERTS_MODE)
 
-    for prog_code, sem_num in active_groups:
+    for (prog_code, mapped_sem), user_sems in groups.items():
         try:
-            ok, cnt, diffs = await run_live_sync(prog_code, sem_num)
+            ok, _cnt, _diffs = await run_live_sync(prog_code, mapped_sem)
             if not ok:
                 continue
 
-            events = get_events_for(prog_code, sem_num)
-            # Find cancelled or rescheduled events
-            changed_events = [
-                e for e in events
-                if (e.get("is_cancelled") or e.get("is_rescheduled")) and not e.get("is_moved_away")
-            ]
+            events = get_events_for(prog_code, mapped_sem)
+            new_changes = []
+            for ev, change_type in find_upcoming_changes(events, now, SCHEDULE_ALERTS_DAYS_AHEAD):
+                h = change_hash_for(prog_code, mapped_sem, ev, change_type)
+                if not await asyncio.to_thread(db.is_change_notified, h):
+                    new_changes.append((ev, change_type, h))
+            if not new_changes:
+                continue
 
-            for ev in changed_events:
-                ev_id = ev.get("id") or "unknown"
-                change_type = "cancelled" if ev.get("is_cancelled") else "rescheduled"
-                ch_date = ev.get("date").strftime("%d.%m.%Y") if ev.get("date") else ""
-                ch_time = ev.get("time", "")
-                change_hash = f"{prog_code}_{sem_num}_{ev_id}_{change_type}_{ch_date}_{ch_time}"
+            students = []
+            for s in user_sems:
+                students.extend(await asyncio.to_thread(db.get_users_for_program_semester, prog_code, s))
+            if SCHEDULE_ALERTS_MODE == "test":
+                students = [st for st in students if st["user_id"] in TEST_ALERT_USER_IDS]
 
-                if not await asyncio.to_thread(db.is_change_notified, change_hash):
-                    target_students = await asyncio.to_thread(
-                        db.get_users_for_program_semester, prog_code, sem_num
-                    )
-                    # STRICT SAFETY RULE: Only alert test whitelist (Daniel & Danik Sinica) - NEVER spam all students!
-                    target_students = [s for s in target_students if s["user_id"] in TEST_ALERT_USER_IDS]
-                    if not target_students:
-                        await asyncio.to_thread(
-                            db.mark_change_notified, ev_id, prog_code, sem_num, change_type, change_hash
-                        )
-                        continue
+            outgoing = get_outgoing_queue(context.bot)
+            sent = 0
+            for st in students:
+                change_events = [ev for ev, _, _ in new_changes]
+                relevant_ids = {id(ev) for ev in filter_schedule_events(change_events, prog_code, mapped_sem, st.get("subgroup") or "")}
+                relevant = [(ev, ct) for ev, ct, _ in new_changes if id(ev) in relevant_ids]
+                if not relevant:
+                    continue
+                lang = st.get("language") or "ru"
+                text = build_change_alert(relevant, prog_code, mapped_sem, lang)
+                if await outgoing.enqueue_wait(chat_id=st["user_id"], text=text, parse_mode="HTML"):
+                    sent += 1
 
-                    logger.info(f"New {change_type} detected: {ev.get('subj')} ({ev_id}) for {prog_code} sem {sem_num}. Alerting {len(target_students)} test admins.")
-
-                    outgoing = get_outgoing_queue(context.bot)
-                    for st in target_students:
-                        st_id = st["user_id"]
-                        st_lang = st.get("language") or "ru"
-
-                        title_tag = locales.get_t("auto_alert_cancel_title", st_lang) if change_type == "cancelled" else locales.get_t("auto_alert_resched_title", st_lang)
-                        prog_label = PROGRAM_SHORT.get(prog_code, PROGRAMS.get(prog_code, prog_code)) if st_lang == "ru" else PROGRAMS.get(prog_code, prog_code)
-                        sem_label = locales.get_semester_label(sem_num, st_lang)
-                        grp_str = f"{prog_label} ({sem_label})"
-
-                        ev_text = format_event(ev, lang=st_lang)
-                        alert_msg = (
-                            f"{title_tag} <i>[TEST NOTIFICATION]</i>\n\n"
-                            f"🎓 <b>{grp_str}</b>\n"
-                            f"📅 <b>{ch_date}</b>\n\n"
-                            f"{ev_text}"
-                        )
-
-                        try:
-                            await outgoing.enqueue(chat_id=st_id, text=alert_msg, parse_mode="HTML")
-                        except Exception as send_err:
-                            logger.warning(f"Could not send test alert to admin {st_id}: {send_err}")
-
-                    await asyncio.to_thread(
-                        db.mark_change_notified, ev_id, prog_code, sem_num, change_type, change_hash
-                    )
+            logger.info(
+                "schedule_monitor: %s new change(s) for %s sem %s, alerted %s student(s)",
+                len(new_changes), prog_code, mapped_sem, sent,
+            )
+            for ev, change_type, h in new_changes:
+                await asyncio.to_thread(
+                    db.mark_change_notified, ev.get("id") or "unknown", prog_code, mapped_sem, change_type, h
+                )
         except Exception as group_err:
-            logger.error(f"Error checking changes for {prog_code} sem {sem_num}: {group_err}")
+            logger.error(f"Error checking changes for {prog_code} sem {mapped_sem}: {group_err}")
 
         await asyncio.sleep(3)
 
@@ -3909,10 +3971,24 @@ def main():
     app.add_handler(InlineQueryHandler(handle_inline_query))
     app.add_error_handler(on_error)
 
-    # Background Sync Schedule (silent background sync every 4h and 07:00 AM, NO spam monitor)
+    # Background jobs: silent sync every 4h and at 07:00, plus the class change monitor
     if app.job_queue:
         app.job_queue.run_repeating(scheduled_sync_job, interval=14400, first=3600)
         app.job_queue.run_daily(scheduled_sync_job, time=time(7, 0, tzinfo=TIMEZONE))
+        if SCHEDULE_ALERTS_MODE != "off":
+            app.job_queue.run_repeating(
+                schedule_monitor_job,
+                interval=SCHEDULE_ALERTS_INTERVAL_MINUTES * 60,
+                first=120,
+                name="schedule_monitor",
+                job_kwargs={"max_instances": 1, "coalesce": True},
+            )
+            logger.info(
+                "Class change alerts scheduled: mode=%s every %s min",
+                SCHEDULE_ALERTS_MODE, SCHEDULE_ALERTS_INTERVAL_MINUTES,
+            )
+    else:
+        logger.warning("JobQueue unavailable (APScheduler missing): background sync and change alerts are off")
 
     logger.info("DU Schedule Bot successfully started and polling...")
     app.run_polling()

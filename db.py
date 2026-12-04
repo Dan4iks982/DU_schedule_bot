@@ -1115,9 +1115,11 @@ def get_users_for_program_semester(prog_code: str, sem: int) -> List[Dict[str, A
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
-        SELECT user_id, username, first_name, language, program_code, semester, notifications_enabled
+        SELECT user_id, username, first_name, language, program_code, semester, notifications_enabled, subgroup
         FROM users
-        WHERE program_code = ? AND semester = ? AND is_blocked = 0 AND (notifications_enabled IS NULL OR notifications_enabled != 0)
+        WHERE program_code = ? AND semester = ? AND is_blocked = 0
+          AND (bot_blocked_by_user IS NULL OR bot_blocked_by_user = 0)
+          AND (notifications_enabled IS NULL OR notifications_enabled != 0)
     """, (prog_code, sem))
     rows = [dict(r) for r in cur.fetchall()]
     conn.close()
